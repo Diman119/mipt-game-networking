@@ -14,31 +14,47 @@ const char* PORT = "2026";
 std::atomic<bool> running{true};
 
 std::string buffered_msg;
-// clang-format off
-std::vector<std::string> messages = {
-    "https://youtu.be/dQw4w9WgXcQ?si=Ox1lQULEyKpisqd",
-    "Never gonna give you up",
-    "Never gonna let you down",
-    "Never gonna run around and desert you",
-    "Never gonna make you cry",
-    "Never gonna say goodbye",
-    "Never gonna tell a lie and hurt you",
-    "..."};
-// clang-format on
 
 addrinfo addr_info;
 int sfd;
 
 void receive_messages()
 {
-	int message_num = -1;
+	constexpr size_t buf_size = 1024;
+	char buffer[buf_size];
+
 	while (running)
 	{
-		message_num = (message_num + 1) % messages.size();
-		std::cout << "\rRick: " << messages[message_num] << "\n";
-		std::cout << "> " << buffered_msg << std::flush;
+		memset(buffer, 0, buf_size);
 
-		std::this_thread::sleep_for(std::chrono::seconds(5));
+		sockaddr_in socket_in;
+		socklen_t socket_len = sizeof(sockaddr_in);
+		ssize_t num_bytes =
+			recvfrom(sfd, buffer, buf_size - 1, 0, reinterpret_cast<sockaddr*>(&socket_in), &socket_len);
+		if (num_bytes > 0)
+		{
+			std::cout << "\r" << buffer << "\n> " << std::flush;
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+}
+
+void send_to_server(const std::string& msg)
+{
+	ssize_t res = sendto(sfd, msg.c_str(), msg.size(), 0, addr_info.ai_addr, addr_info.ai_addrlen);
+	if (res == -1)
+	{
+		std::cout << strerror(errno) << std::endl;
+	}
+}
+
+void heartbeat_loop()
+{
+	while (running)
+	{
+		send_to_server("/hb");
+		std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 	}
 }
 
@@ -72,12 +88,8 @@ void handle_input()
 		else if (!buffered_msg.empty())
 		{
 			std::cout << "\rYou sent: " << buffered_msg << "\n";
-			ssize_t res =
-				sendto(sfd, buffered_msg.c_str(), buffered_msg.size(), 0, addr_info.ai_addr, addr_info.ai_addrlen);
-			if (res == -1)
-			{
-				std::cout << strerror(errno) << std::endl;
-			}
+
+			send_to_server(buffered_msg);
 
 			buffered_msg.clear();
 			std::cout << "> " << std::flush;
@@ -98,11 +110,15 @@ int main(int argc, const char** argv)
 			  << "> ";
 
 	std::thread receiver(receive_messages);
+	std::thread heartbeat(heartbeat_loop);
+
 	while (running)
 	{
 		handle_input();
 	}
 
 	receiver.join();
+	heartbeat.join();
+
 	return 0;
 }
