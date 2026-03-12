@@ -6,7 +6,10 @@
 #include <ranges>
 #include <unordered_map>
 
+#include "mytcp.h"
 #include "socket_tools.h"
+
+#include "blocking_queue.hpp"
 
 
 const char* PORT = "2026";
@@ -25,6 +28,7 @@ struct client_info
 {
 	sockaddr_in address;
 	std::chrono::time_point<std::chrono::steady_clock> last_seen_time;
+	mytcp_socket_data socket_data;
 };
 
 struct duel_info
@@ -46,7 +50,9 @@ struct duel_info
 };
 
 std::unordered_map<std::string, client_info> client_info_map;
+std::mutex ci_map_mutex;
 duel_info current_duel{};
+blocking_queue<std::pair<std::string, std::string>> send_queue;
 
 std::string address_to_key(const sockaddr_in& address)
 {
@@ -56,45 +62,22 @@ std::string address_to_key(const sockaddr_in& address)
 	return result;
 }
 
-void send_to_client(const std::string& msg, const sockaddr_in* address)
+void send_to_client(const std::string& key, const std::string& msg)
 {
-	ssize_t res = sendto(sfd, msg.c_str(), msg.size(), 0, reinterpret_cast<const sockaddr*>(address), sizeof(*address));
-	if (res == -1)
-	{
-		std::cout << strerror(errno) << std::endl;
-	}
+	send_queue.Push({key, msg});
 }
 
 void broadcast(const std::string& msg)
 {
-	for (const auto& info : client_info_map | std::views::values)
+	for (const auto& key : client_info_map | std::views::keys)
 	{
-		send_to_client(msg, &info.address);
+		send_to_client(key, msg);
 	}
 }
 
 void process_message(const sockaddr_in& from, const std::string_view& msg)
 {
-	const auto now = std::chrono::steady_clock::now();
 	const auto key = address_to_key(from);
-
-	{
-		auto it = client_info_map.find(key);
-		if (it == client_info_map.end())
-		{
-			std::cout << "Client (" << key << ") connected" << std::endl;
-			client_info_map.emplace(key, client_info{from, now});
-		}
-		else
-		{
-			it->second.last_seen_time = now;
-		}
-	}
-
-	if (msg == "/hb")
-	{
-		return;
-	}
 
 	if (msg.starts_with("/all "))
 	{
@@ -124,13 +107,13 @@ void process_message(const sockaddr_in& from, const std::string_view& msg)
 		{
 			std::string error_msg = "Error: no client with port ";
 			error_msg += port_str;
-			send_to_client(error_msg, &from);
+			send_to_client(key, error_msg);
 			return;
 		}
 
 		auto forwarded_msg = '(' + key + "): ";
 		forwarded_msg += msg.substr(port_end + 1);
-		send_to_client(forwarded_msg, &it->second.address);
+		send_to_client(target_key, forwarded_msg);
 
 		return;
 	}
@@ -146,12 +129,12 @@ void process_message(const sockaddr_in& from, const std::string_view& msg)
 		if (current_duel.p2_key.empty())
 		{
 			current_duel.p2_key = key;
-			send_to_client(current_duel.task, &from);
-			send_to_client(current_duel.task, &client_info_map[current_duel.p1_key].address);
+			send_to_client(key, current_duel.task);
+			send_to_client(current_duel.p1_key, current_duel.task);
 			return;
 		}
 
-		send_to_client("Error: duel already has 2 players", &from);
+		send_to_client(key, "Error: duel already has 2 players");
 		return;
 	}
 
@@ -159,19 +142,19 @@ void process_message(const sockaddr_in& from, const std::string_view& msg)
 	{
 		if (current_duel.p2_key.empty())
 		{
-			send_to_client("Error: duel has not started yet", &from);
+			send_to_client(key, "Error: duel has not started yet");
 			return;
 		}
 
 		if (key != current_duel.p1_key && key != current_duel.p2_key)
 		{
-			send_to_client("Error: you are not a participant of current duel", &from);
+			send_to_client(key, "Error: you are not a participant of current duel");
 			return;
 		}
 
 		if (current_duel.answer != msg.substr(8))
 		{
-			send_to_client("Wrong answer", &from);
+			send_to_client(key, "Wrong answer");
 			return;
 		}
 
@@ -191,7 +174,7 @@ void check_clients_alive()
 
 	for (auto it = client_info_map.begin(), end = client_info_map.end(); it != end;)
 	{
-		if (std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.last_seen_time).count() < 3000)
+		if (std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.last_seen_time).count() < 10000)
 		{
 			++it;
 			continue;
@@ -205,6 +188,20 @@ void check_clients_alive()
 	}
 }
 
+void sender_loop()
+{
+	std::pair<std::string, std::string> p;
+	while (send_queue.Pop(p))
+	{
+		client_info* ci;
+		{
+			std::lock_guard guard(ci_map_mutex);
+			ci = &client_info_map[p.first];
+		}
+		reliable_send(p.second, ci->socket_data, sfd, reinterpret_cast<sockaddr*>(&ci->address), sizeof(ci->address));
+	}
+}
+
 int main(int argc, const char** argv)
 {
 	sfd = create_server(PORT);
@@ -213,6 +210,8 @@ int main(int argc, const char** argv)
 		std::cout << "Failed to create a socket\n";
 		return 1;
 	}
+
+		std::thread sender(sender_loop);
 
 	std::cout << "ChatServer - Listening!\n";
 
@@ -227,7 +226,7 @@ int main(int argc, const char** argv)
 
 	while (true)
 	{
-		const auto now = std::chrono::steady_clock::now();
+		auto now = std::chrono::steady_clock::now();
 		if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_client_check).count() > 1000)
 		{
 			check_clients_alive();
@@ -248,9 +247,38 @@ int main(int argc, const char** argv)
 				recvfrom(sfd, buffer, buf_size - 1, 0, reinterpret_cast<sockaddr*>(&socket_in), &socket_len);
 			if (num_bytes > 0)
 			{
-				process_message(socket_in, {buffer, static_cast<size_t>(num_bytes)});
+				now = std::chrono::steady_clock::now();
+				const auto key = address_to_key(socket_in);
+
+				client_info* ci;
+				{
+					std::lock_guard guard(ci_map_mutex);
+						auto it = client_info_map.find(key);
+					if (it == client_info_map.end())
+					{
+						std::cout << "Client (" << key << ") connected" << std::endl;
+						ci = &client_info_map[key];
+						ci->address = socket_in;
+					}
+					else
+					{
+						ci = &it->second;
+					}
+				}
+				ci->last_seen_time = now;
+
+				auto msg = process_packet(buffer, num_bytes, ci->socket_data, sfd,
+					reinterpret_cast<sockaddr*>(&socket_in), sizeof(socket_in));
+				if (!msg.empty())
+				{
+					process_message(socket_in, msg); ///////////////////
+				}
 			}
 		}
 	}
+
+	send_queue.RequestShutdown(); // need a way to exit server loop?
+	sender.join();
+
 	return 0;
 }

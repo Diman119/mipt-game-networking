@@ -1,4 +1,5 @@
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <iostream>
 #include <netdb.h>
@@ -6,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "mytcp.h"
 #include "socket_tools.h"
 
 
@@ -17,6 +19,8 @@ std::string buffered_msg;
 
 addrinfo addr_info;
 int sfd;
+
+mytcp_socket_data socket_data;
 
 void receive_messages()
 {
@@ -33,19 +37,14 @@ void receive_messages()
 			recvfrom(sfd, buffer, buf_size - 1, 0, reinterpret_cast<sockaddr*>(&socket_in), &socket_len);
 		if (num_bytes > 0)
 		{
-			std::cout << "\r" << buffer << "\n> " << std::flush;
+			auto msg = process_packet(buffer, num_bytes, socket_data, sfd, addr_info.ai_addr, addr_info.ai_addrlen);
+			if (!msg.empty())
+			{
+				std::cout << "\r" << msg << "\n> " << std::flush;
+			}
 		}
 
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	}
-}
-
-void send_to_server(const std::string& msg)
-{
-	ssize_t res = sendto(sfd, msg.c_str(), msg.size(), 0, addr_info.ai_addr, addr_info.ai_addrlen);
-	if (res == -1)
-	{
-		std::cout << strerror(errno) << std::endl;
 	}
 }
 
@@ -53,7 +52,7 @@ void heartbeat_loop()
 {
 	while (running)
 	{
-		send_to_server("/hb");
+		send_ack(socket_data, sfd, addr_info.ai_addr, addr_info.ai_addrlen); // just send something
 		std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 	}
 }
@@ -89,7 +88,7 @@ void handle_input()
 		{
 			std::cout << "\rYou sent: " << buffered_msg << "\n";
 
-			send_to_server(buffered_msg);
+			reliable_send(buffered_msg, socket_data, sfd, addr_info.ai_addr, addr_info.ai_addrlen);
 
 			buffered_msg.clear();
 			std::cout << "> " << std::flush;

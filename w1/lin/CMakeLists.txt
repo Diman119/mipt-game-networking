@@ -11,11 +11,13 @@ SET(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(W1_CLIENT_SOURCES
         client.cpp
         socket_tools.cpp
+        mytcp.cpp
 )
 
 set(W1_SERVER_SOURCES
         server.cpp
         socket_tools.cpp
+        mytcp.cpp
 )
 
 add_executable(w1_client ${W1_CLIENT_SOURCES})
